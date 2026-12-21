@@ -2,14 +2,21 @@ import { Injectable } from '@angular/core';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { BehaviorSubject, Observable, Subscription } from 'rxjs';
 
 import { IssPosition } from '../../../core/models/iss-position.model';
+import { ThreeObjectInteractionService } from './three-object-interaction.service';
+import { IssPositionInterpolator } from './iss-position-interpolator';
 
 const EARTH_RADIUS_SCENE = 90;
 const EARTH_RADIUS_KM = 6_371;
 const INITIAL_CAMERA_RADIUS = 160;
 const FOLLOW_RESUME_DELAY_MS = 30_000;
 const MINIMUM_CAMERA_RADIUS = EARTH_RADIUS_SCENE + 1;
+const MAXIMUM_CAMERA_RADIUS = EARTH_RADIUS_SCENE * 5;
+const ISS_CAMERA_CLEARANCE_MARGIN_FACTOR = 1.5;
+const CAMERA_ZOOM_FACTOR = 1.2;
+const ISS_OBJECT_ID = 'iss';
 
 @Injectable()
 export class ThreeSceneService {
@@ -17,12 +24,28 @@ export class ThreeSceneService {
   private readonly camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1_000);
   private readonly renderer = new THREE.WebGLRenderer({ antialias: true });
   private readonly targetPosition = new THREE.Vector3();
-  private readonly raycaster = new THREE.Raycaster();
-  private readonly pointer = new THREE.Vector2();
   private readonly pointerDown = new THREE.Vector2();
+  private readonly issBoundingSphere = new THREE.Sphere();
+  private readonly issWorldCenter = new THREE.Vector3();
+  private readonly issWorldScale = new THREE.Vector3();
+  private readonly positionInterpolator = new IssPositionInterpolator();
+  private readonly earthSunDirectionLocal = new THREE.Vector3(-1, 0, 0);
+  private readonly hasSolarPositionUniform = { value: 0 };
   private readonly followCameraDistance = INITIAL_CAMERA_RADIUS;
   private readonly trajectoryMaterial = new THREE.LineBasicMaterial({ vertexColors: true });
   private readonly liveConnectorMaterial = new THREE.LineBasicMaterial({ color: 0x8b00ff });
+  private readonly zoomLevelSubject = new BehaviorSubject(0);
+  private readonly interactionSubscription: Subscription;
+
+  readonly zoomLevel$: Observable<number> = this.zoomLevelSubject.asObservable();
+
+  constructor(private readonly objectInteractions: ThreeObjectInteractionService) {
+    this.interactionSubscription = objectInteractions.selection$.subscribe((selection) => {
+      if (selection) {
+        this.selectIss(selection.id);
+      }
+    });
+  }
 
   private controls?: OrbitControls;
   private iss?: THREE.Object3D;
@@ -30,10 +53,12 @@ export class ThreeSceneService {
   private trajectoryLine?: THREE.Line;
   private liveConnector?: THREE.Line;
   private liveConnectorStart?: THREE.Vector3;
+  private earthNightTexture?: THREE.Texture;
   private resizeObserver?: ResizeObserver;
   private initialized = false;
   private initialCameraPositioned = false;
   private followingIss = false;
+  private pageWasHidden = false;
   private cameraFollowDistance = this.followCameraDistance;
   private followResumeTimer?: ReturnType<typeof setTimeout>;
 
@@ -41,6 +66,7 @@ export class ThreeSceneService {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     host.appendChild(this.renderer.domElement);
+    this.objectInteractions.attach(this.renderer.domElement, this.camera);
 
     this.camera.position.set(0, 0, 250);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
@@ -49,10 +75,12 @@ export class ThreeSceneService {
     this.controls.autoRotateSpeed = -0.01;
     this.controls.enablePan = false;
     this.controls.minDistance = MINIMUM_CAMERA_RADIUS;
+    this.controls.maxDistance = MAXIMUM_CAMERA_RADIUS;
     this.renderer.domElement.addEventListener('pointerdown', this.recordPointerDown);
     this.renderer.domElement.addEventListener('pointermove', this.stopFollowingOnOrbit);
-    this.renderer.domElement.addEventListener('pointerup', this.selectIss);
     this.renderer.domElement.addEventListener('wheel', this.captureFollowZoom, { passive: true });
+    this.pageWasHidden = document.visibilityState === 'hidden';
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
 
     this.scene.add(new THREE.AmbientLight(0xffffff, 0.8));
     this.scene.add(new THREE.DirectionalLight('#fcffbe', 1));
@@ -68,6 +96,7 @@ export class ThreeSceneService {
     this.resize(host);
     this.initialized = true;
     this.renderer.setAnimationLoop(() => this.render());
+    this.updateZoomLevel();
   }
 
   update(position: IssPosition | null, trajectory: readonly IssPosition[]): void {
@@ -77,10 +106,42 @@ export class ThreeSceneService {
 
     if (position) {
       this.targetPosition.copy(this.toCartesian(position));
+      this.positionInterpolator.addSample(position);
+      this.updateSunDirection(position);
       this.positionInitialCamera();
     }
 
     this.replaceTrajectory(trajectory);
+  }
+
+  zoomIn(): void {
+    this.zoomCamera(1 / CAMERA_ZOOM_FACTOR);
+  }
+
+  zoomOut(): void {
+    this.zoomCamera(CAMERA_ZOOM_FACTOR);
+  }
+
+  locateIss(): void {
+    this.selectIss(ISS_OBJECT_ID);
+  }
+
+  setZoomLevel(level: number): void {
+    if (!Number.isFinite(level)) {
+      throw new RangeError('Camera zoom level must be a finite number.');
+    }
+
+    const controls = this.controls;
+    if (!controls) {
+      return;
+    }
+
+    const zoomLevel = THREE.MathUtils.clamp(level, 0, 100);
+    const distance = controls.maxDistance * Math.pow(
+      controls.minDistance / controls.maxDistance,
+      zoomLevel / 100
+    );
+    this.setCameraDistance(distance);
   }
 
   destroy(): void {
@@ -89,13 +150,17 @@ export class ThreeSceneService {
     this.controls?.dispose();
     this.renderer.domElement.removeEventListener('pointerdown', this.recordPointerDown);
     this.renderer.domElement.removeEventListener('pointermove', this.stopFollowingOnOrbit);
-    this.renderer.domElement.removeEventListener('pointerup', this.selectIss);
     this.renderer.domElement.removeEventListener('wheel', this.captureFollowZoom);
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    this.objectInteractions.destroy();
+    this.interactionSubscription.unsubscribe();
     if (this.followResumeTimer) {
       clearTimeout(this.followResumeTimer);
     }
     this.trajectoryMaterial.dispose();
     this.liveConnectorMaterial.dispose();
+    this.earthNightTexture?.dispose();
+    this.zoomLevelSubject.complete();
     this.scene.traverse((object) => {
       if (object instanceof THREE.Mesh) {
         object.geometry.dispose();
@@ -107,13 +172,23 @@ export class ThreeSceneService {
   }
 
   private async addEarth(): Promise<void> {
-    const [vertexShader, fragmentShader, atmosphereVertexShader, atmosphereFragmentShader] =
+    const [
+      vertexShader,
+      fragmentShader,
+      atmosphereVertexShader,
+      atmosphereFragmentShader,
+      nightTexture
+    ] =
       await Promise.all([
         this.loadTextAsset('shaders/vertex.glsl'),
         this.loadTextAsset('shaders/fragment.glsl'),
         this.loadTextAsset('shaders/atmosVertex.glsl'),
-        this.loadTextAsset('shaders/atmosFragment.glsl')
+        this.loadTextAsset('shaders/atmosFragment.glsl'),
+        new THREE.TextureLoader().loadAsync(
+          this.assetUrl('images/earth_night_lights_2048.jpg')
+        )
       ]);
+    this.earthNightTexture = nightTexture;
 
     const cubeTextureLoader = new THREE.CubeTextureLoader().setPath(
       this.assetUrl('textures/environmentMaps/')
@@ -130,6 +205,9 @@ export class ThreeSceneService {
         fragmentShader,
         uniforms: {
           uEarthTexture: { value: earthTexture },
+          uNightTexture: { value: nightTexture },
+          uSunDirectionLocal: { value: this.earthSunDirectionLocal },
+          uHasSolarPosition: this.hasSolarPositionUniform,
           uTextureLongitudeOffset: { value: 0.5 }
         }
       })
@@ -152,14 +230,27 @@ export class ThreeSceneService {
   private async addIssModel(): Promise<void> {
     const gltf = await new GLTFLoader().loadAsync(this.assetUrl('models/iss-station.gltf'));
     this.iss = gltf.scene;
-    this.iss.scale.setScalar(2);
+    this.iss.scale.setScalar(0.2);
     this.scene.add(this.iss);
+    this.iss.updateMatrixWorld(true);
+
+    const worldBoundingSphere = new THREE.Box3()
+      .setFromObject(this.iss)
+      .getBoundingSphere(new THREE.Sphere());
+    const localBoundingCenter = this.iss.worldToLocal(worldBoundingSphere.center.clone());
+    const localBoundingRadius = worldBoundingSphere.radius / this.iss.scale.x;
+    this.issBoundingSphere.set(localBoundingCenter, localBoundingRadius);
 
     this.hitSphere = new THREE.Mesh(
-      new THREE.SphereGeometry(7, 16, 16),
+      new THREE.SphereGeometry(localBoundingRadius, 16, 16),
       new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false })
     );
-    this.scene.add(this.hitSphere);
+    this.hitSphere.position.copy(localBoundingCenter);
+    this.iss.add(this.hitSphere);
+    this.objectInteractions.register(ISS_OBJECT_ID, this.hitSphere, {
+      name: 'International Space Station',
+      type: 'space-station'
+    });
   }
 
   private replaceTrajectory(samples: readonly IssPosition[]): void {
@@ -203,15 +294,40 @@ export class ThreeSceneService {
     );
   }
 
+  private updateSunDirection(position: IssPosition): void {
+    if (position.solarLatitude === undefined || position.solarLongitude === undefined) {
+      return;
+    }
+
+    const latitude = THREE.MathUtils.degToRad(position.solarLatitude);
+    const longitude = THREE.MathUtils.degToRad(
+      ((position.solarLongitude % 360) + 360) % 360
+    );
+    const latitudeScale = Math.cos(latitude);
+    this.earthSunDirectionLocal
+      .set(
+        -latitudeScale * Math.cos(longitude),
+        Math.sin(latitude),
+        latitudeScale * Math.sin(longitude)
+      )
+      .normalize();
+    this.hasSolarPositionUniform.value = 1;
+  }
+
   private render(): void {
-    if (this.iss) {
-      this.iss.position.lerp(this.targetPosition, 0.035);
+    const displayPosition = this.positionInterpolator.getPositionAt(Date.now() / 1000);
+    if (this.iss && displayPosition) {
+      this.iss.position.copy(this.toCartesian(displayPosition));
       this.iss.lookAt(0, 0, 0);
-      this.hitSphere?.position.copy(this.iss.position);
+      this.updateMinimumCameraDistance();
       this.updateLiveConnector();
       this.updateCameraFollow();
     }
     this.controls?.update();
+    if (this.followingIss && this.controls) {
+      this.cameraFollowDistance = this.camera.position.distanceTo(this.controls.target);
+    }
+    this.updateZoomLevel();
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -241,23 +357,17 @@ export class ThreeSceneService {
     this.pointerDown.set(event.clientX, event.clientY);
   };
 
-  private readonly selectIss = (event: PointerEvent): void => {
-    if (!this.hitSphere || event.button !== 0 || this.pointerDown.distanceTo(new THREE.Vector2(event.clientX, event.clientY)) > 5) {
-      return;
-    }
-
-    const bounds = this.renderer.domElement.getBoundingClientRect();
-    this.pointer.set(
-      ((event.clientX - bounds.left) / bounds.width) * 2 - 1,
-      -((event.clientY - bounds.top) / bounds.height) * 2 + 1
-    );
-    this.raycaster.setFromCamera(this.pointer, this.camera);
-
-    if (this.raycaster.intersectObject(this.hitSphere).length > 0) {
+  private readonly selectIss = (selectionId: string): void => {
+    if (selectionId === ISS_OBJECT_ID) {
       this.followingIss = true;
-      this.cameraFollowDistance = Math.max(this.camera.position.length(), MINIMUM_CAMERA_RADIUS);
       this.controls?.target.set(0, 0, 0);
+      this.updateMinimumCameraDistance();
+      this.cameraFollowDistance = Math.max(
+        this.camera.position.length(),
+        this.controls?.minDistance ?? MINIMUM_CAMERA_RADIUS
+      );
       this.clearFollowResumeTimer();
+      this.updateZoomLevel();
     }
   };
 
@@ -273,17 +383,75 @@ export class ThreeSceneService {
     if (this.followingIss && this.controls) {
       this.cameraFollowDistance = this.camera.position.distanceTo(this.controls.target);
     }
+    this.updateZoomLevel();
   };
 
-  private updateCameraFollow(): void {
-    if (!this.followingIss || !this.iss || !this.controls) {
+  private readonly handleVisibilityChange = (): void => {
+    if (document.visibilityState === 'hidden') {
+      this.pageWasHidden = true;
+      return;
+    }
+    if (this.pageWasHidden) {
+      this.pageWasHidden = false;
+      this.positionInterpolator.beginResumeTransition(Date.now() / 1000);
+    }
+  };
+
+  private zoomCamera(factor: number): void {
+    if (!this.controls) {
       return;
     }
 
-    const outward = this.iss.position.clone().normalize();
-    const nextDirection = this.camera.position.clone().normalize().lerp(outward, 0.05).normalize();
-    this.camera.position.copy(nextDirection.multiplyScalar(this.cameraFollowDistance));
-    this.controls.target.set(0, 0, 0);
+    const currentDistance = this.camera.position.distanceTo(this.controls.target);
+    this.setCameraDistance(currentDistance * factor);
+  }
+
+  private updateCameraFollow(): void {
+    const controls = this.controls;
+    const iss = this.iss;
+    if (!this.followingIss || !iss || !controls) {
+      return;
+    }
+
+    const nextDirection = this.camera.position
+      .clone()
+      .normalize()
+      .lerp(iss.position.clone().normalize(), 0.05)
+      .normalize();
+    this.camera.position.copy(
+      nextDirection.multiplyScalar(Math.max(this.cameraFollowDistance, controls.minDistance))
+    );
+    controls.target.set(0, 0, 0);
+  }
+
+  private updateMinimumCameraDistance(): void {
+    const controls = this.controls;
+    if (!controls) {
+      return;
+    }
+
+    let minimumDistance = MINIMUM_CAMERA_RADIUS;
+    if (this.iss && !this.issBoundingSphere.isEmpty()) {
+      this.issWorldCenter.copy(this.issBoundingSphere.center);
+      this.iss.localToWorld(this.issWorldCenter);
+      this.iss.getWorldScale(this.issWorldScale);
+      const maximumScale = Math.max(
+        Math.abs(this.issWorldScale.x),
+        Math.abs(this.issWorldScale.y),
+        Math.abs(this.issWorldScale.z)
+      );
+      const worldRadius = this.issBoundingSphere.radius * maximumScale;
+      minimumDistance = Math.max(
+        minimumDistance,
+        this.issWorldCenter.length() +
+          worldRadius * (1 + ISS_CAMERA_CLEARANCE_MARGIN_FACTOR)
+      );
+    }
+
+    controls.minDistance = Math.min(minimumDistance, controls.maxDistance);
+    if (this.followingIss) {
+      this.cameraFollowDistance = Math.max(this.cameraFollowDistance, controls.minDistance);
+    }
   }
 
   private updateLiveConnector(): void {
@@ -314,11 +482,63 @@ export class ThreeSceneService {
   private scheduleFollowResume(): void {
     this.clearFollowResumeTimer();
     this.followResumeTimer = setTimeout(() => {
+      const controls = this.controls;
+      if (!controls) {
+        return;
+      }
+
       this.followingIss = true;
-      this.cameraFollowDistance = Math.max(this.camera.position.length(), MINIMUM_CAMERA_RADIUS);
-      this.controls?.target.set(0, 0, 0);
+      this.updateMinimumCameraDistance();
+      this.cameraFollowDistance = Math.max(
+        this.camera.position.length(),
+        controls.minDistance
+      );
+      controls.target.set(0, 0, 0);
+      this.updateZoomLevel();
       this.followResumeTimer = undefined;
     }, FOLLOW_RESUME_DELAY_MS);
+  }
+
+  private setCameraDistance(distance: number): void {
+    const controls = this.controls;
+    if (!controls) {
+      return;
+    }
+
+    const offset = this.camera.position.clone().sub(controls.target);
+    if (offset.lengthSq() === 0) {
+      offset.set(0, 0, 1);
+    }
+    offset.setLength(
+      THREE.MathUtils.clamp(distance, controls.minDistance, controls.maxDistance)
+    );
+    this.camera.position.copy(controls.target).add(offset);
+    controls.update();
+
+    if (this.followingIss) {
+      this.cameraFollowDistance = this.camera.position.distanceTo(controls.target);
+    }
+    this.updateZoomLevel();
+  }
+
+  private updateZoomLevel(): void {
+    const controls = this.controls;
+    if (!controls) {
+      return;
+    }
+
+    const distance = THREE.MathUtils.clamp(
+      this.camera.position.distanceTo(controls.target),
+      controls.minDistance,
+      controls.maxDistance
+    );
+    const zoomRange = Math.log(controls.maxDistance / controls.minDistance);
+    const zoomLevel = zoomRange === 0
+      ? 100
+      : Math.round(Math.log(controls.maxDistance / distance) / zoomRange * 100);
+    if (this.zoomLevelSubject.value !== zoomLevel) {
+      this.zoomLevelSubject.next(zoomLevel);
+    }
   }
 
   private clearFollowResumeTimer(): void {
@@ -336,6 +556,14 @@ export class ThreeSceneService {
     this.camera.position.copy(this.targetPosition.clone().normalize().multiplyScalar(INITIAL_CAMERA_RADIUS));
     this.controls.target.set(0, 0, 0);
     this.controls.update();
+    if (this.followingIss) {
+      this.updateMinimumCameraDistance();
+      this.cameraFollowDistance = Math.max(
+        this.camera.position.length(),
+        this.controls.minDistance
+      );
+    }
     this.initialCameraPositioned = true;
+    this.updateZoomLevel();
   }
 }
