@@ -20,9 +20,11 @@ import { FooterComponent } from './shared/footer/footer.component';
     <app-iss-camera-controls
       [hasLocation]="tracker.currentPosition() !== null"
       [zoomLevel]="issScene.zoomLevel()"
+      [pitch]="issScene.cameraPitch()"
       (zoomIn)="issScene.zoomIn()"
       (zoomOut)="issScene.zoomOut()"
       (zoomLevelChange)="issScene.setZoomLevel($event)"
+      (pitchChange)="issScene.setCameraPitch($event)"
       (locate)="issScene.locateIss()">
     </app-iss-camera-controls>
     <app-iss-sidebar></app-iss-sidebar>

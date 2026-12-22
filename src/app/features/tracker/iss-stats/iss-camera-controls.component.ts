@@ -20,6 +20,19 @@ import { Component, EventEmitter, Input, Output } from '@angular/core';
       <button type="button" aria-label="Zoom out" title="Zoom out" (click)="zoomOut.emit()">
         <span aria-hidden="true">−</span>
       </button>
+      <label class="camera-controls__pitch">
+        <span aria-hidden="true">Pitch</span>
+        <input
+          class="camera-controls__slider"
+          type="range"
+          min="-15"
+          max="15"
+          step="1"
+          aria-label="Camera pitch"
+          [attr.aria-valuetext]="'Camera pitch ' + pitch + ' degrees'"
+          [value]="pitch"
+          (input)="onPitchInput($event)">
+      </label>
       <button
         class="camera-controls__locate"
         type="button"
@@ -92,6 +105,20 @@ import { Component, EventEmitter, Input, Output } from '@angular/core';
       direction: rtl;
     }
 
+    .camera-controls__pitch {
+      align-items: center;
+      color: #f5f5ff;
+      display: flex;
+      flex-direction: column;
+      font-size: 0.65rem;
+      gap: 0.1rem;
+      text-align: center;
+    }
+
+    .camera-controls__pitch .camera-controls__slider {
+      height: 5rem;
+    }
+
     .camera-controls__locate {
       border-top: 1px solid rgb(255 255 255 / 20%) !important;
       border-radius: 0 !important;
@@ -116,20 +143,32 @@ import { Component, EventEmitter, Input, Output } from '@angular/core';
       .camera-controls__slider {
         height: 4rem;
       }
+
+      .camera-controls__pitch .camera-controls__slider {
+        height: 3rem;
+      }
     }
   `]
 })
 export class IssCameraControlsComponent {
   @Input() hasLocation = false;
   @Input() zoomLevel = 0;
+  @Input() pitch = 0;
   @Output() readonly zoomIn = new EventEmitter<void>();
   @Output() readonly zoomOut = new EventEmitter<void>();
   @Output() readonly zoomLevelChange = new EventEmitter<number>();
+  @Output() readonly pitchChange = new EventEmitter<number>();
   @Output() readonly locate = new EventEmitter<void>();
 
   onZoomLevelInput(event: Event): void {
     if (event.target instanceof HTMLInputElement) {
       this.zoomLevelChange.emit(event.target.valueAsNumber);
+    }
+  }
+
+  onPitchInput(event: Event): void {
+    if (event.target instanceof HTMLInputElement) {
+      this.pitchChange.emit(event.target.valueAsNumber);
     }
   }
 }

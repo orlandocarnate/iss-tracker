@@ -103,6 +103,7 @@ export class IssSceneComponent implements AfterViewInit, OnChanges, OnDestroy {
   readonly projectedPosition = signal({ x: 16, y: 16, radius: 0 });
   readonly selectionVersion = signal(0);
   readonly zoomLevel = signal(0);
+  readonly cameraPitch = signal(0);
 
   private readonly destroyRef = inject(DestroyRef);
   private followFrame?: number;
@@ -115,6 +116,10 @@ export class IssSceneComponent implements AfterViewInit, OnChanges, OnDestroy {
     scene.zoomLevel$
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe((level) => this.zoomLevel.set(level));
+
+    scene.cameraPitch$
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe((pitch) => this.cameraPitch.set(pitch));
 
     interactions.selection$
       .pipe(takeUntilDestroyed(this.destroyRef))
@@ -160,8 +165,7 @@ export class IssSceneComponent implements AfterViewInit, OnChanges, OnDestroy {
   }
 
   clearSelection(): void {
-    this.stopFollowingSelection();
-    this.selectedObject.set(null);
+    this.interactions.clearSelection();
   }
 
   zoomIn(): void {
@@ -174,6 +178,10 @@ export class IssSceneComponent implements AfterViewInit, OnChanges, OnDestroy {
 
   setZoomLevel(level: number): void {
     this.scene.setZoomLevel(level);
+  }
+
+  setCameraPitch(pitch: number): void {
+    this.scene.setCameraPitch(pitch);
   }
 
   locateIss(): void {
