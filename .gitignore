@@ -2,7 +2,7 @@ reference/
 old/
 
 # Dependencies
-/node_modules/
+node_modules/
 
 # Angular build and tooling output
 /.angular/

@@ -1,53 +1,60 @@
-# Developer Notes - 2026-08-01
+# Developer Notes - 2026-12-21
 
 ## ELI5 summary
 
-The app is a globe with a tiny ISS model moving around it. Angular runs the page, a service asks an ISS API where the station is, and Three.js draws the Earth, the station, and its orbit. We made the Earth picture line up with real coordinates, gave the orbit a rainbow trail, and taught the camera to follow the station without flying through the globe.
+The app draws Earth and the ISS with Three.js, while Angular supplies live position data and the interface. New timestamped API samples feed a client-side interpolator so the station moves smoothly between updates. The scene also supports reusable 3D selection, an ISS information popover, camera navigation, and Earth day/night lighting.
 
-## What changed
+## Angular application
 
-### Angular 22 application
+- The application uses Angular 22 standalone components and services.
+- `IssSceneComponent` owns the canvas and delegates rendering, camera, model, trajectory, and cleanup work to `ThreeSceneService`.
+- Static models, textures, images, and GLSL shaders are served from `public/`.
+- UI state uses Angular bindings and signals rather than direct DOM mutation.
 
-- Replaced the legacy Webpack and imperative JavaScript application with an Angular 22 standalone application.
-- Added standalone application, scene, statistics, sidebar, and footer components.
-- Moved static models, textures, images, and GLSL shaders to `public/`.
-- Replaced direct DOM mutation and inline handlers with Angular bindings and signals.
+## ISS data and trajectory
 
-### ISS data and trajectory
-
-- `IssApiService` owns all API access.
-- The app polls [Where the ISS At](https://wheretheiss.at/w/developer) every five seconds for the live ISS position.
-- The first live response supplies the timestamp for a one-time, 95-minute historical trajectory request.
-- The historical endpoint allows only small timestamp batches, so the service requests five-minute samples in batches of ten and merges them in chronological order.
-- Live and historical positions now use the same API. Mixing Open Notify with Where the ISS At produced different locations for the same timestamp, which made the path appear to cross the Earth.
-- Orbital radius is calculated from the Earth scene radius and the API-provided altitude:
+- `IssApiService` polls [Where the ISS At](https://wheretheiss.at/w/developer) every five seconds for live position and solar coordinates.
+- The first live response supplies the timestamp for a one-time 95-minute historical trajectory request. Historical positions are requested in five-minute samples, in batches of ten, then merged chronologically.
+- Live and historical positions use the same API. Mixing providers for the same timestamp produced inconsistent locations and made the trajectory appear to cross Earth.
+- Orbital radius is calculated from the Earth scene radius and API altitude:
 
   ```text
   earthRadiusScene * (1 + altitudeKm / 6371)
   ```
 
-### Earth coordinate alignment
+- `IssPositionInterpolator` accepts finite, strictly increasing samples. Duplicate and out-of-order timestamps are ignored.
+- The renderer evaluates the interpolator against wall-clock time, with a five-second buffer behind the newest sample. Latitude/longitude directions are interpolated on the unit sphere; altitude is interpolated linearly. This avoids longitude-wrap artifacts and lets motion progress independently of animation-frame timing.
+- When a hidden tab becomes visible again, the interpolator blends from the last rendered position toward the current time-based position over 1.5 seconds, avoiding a long-pause jump.
+- The historical line retains its sampled timestamps and colors from oldest red to newest violet. A separate violet connector runs from the newest historical point to the displayed, interpolated ISS position.
 
-- Latitude and longitude use the Three.js sphere coordinate conversion directly; ISS positions are not offset for texture placement.
-- The Earth mesh is no longer rotated to compensate for the texture.
-- Instead, `public/shaders/fragment.glsl` offsets the texture U coordinate by `0.5`, aligning the equirectangular map's prime meridian with the geographic coordinate conversion.
+## Earth coordinates and day/night rendering
 
-### Three.js scene and camera
+- Latitude and longitude use the Three.js sphere coordinate conversion directly; the ISS position is not offset to match the texture.
+- `public/shaders/fragment.glsl` offsets the equirectangular map's U coordinate by `0.5` to align its prime meridian with the geographic coordinate conversion.
+- The live API response's `solar_lat` and `solar_lon` fields are mapped to `solarLatitude` and `solarLongitude`, then converted into a sun direction in the Earth's local frame.
+- The fragment shader samples `earth_atmos_2048.jpg` for daylight and `earth_night_lights_2048.jpg` for the night side, blending by the dot product between the local surface normal and sun direction. If solar coordinates are unavailable, it displays the daylight map.
 
-- `IssSceneComponent` owns the canvas and delegates renderer, model, path, and cleanup work to `ThreeSceneService`.
-- The GLTF model loads once and moves smoothly toward each live position.
-- The initial camera is placed on the current ISS-facing side of the Earth.
-- An invisible hit sphere surrounds the ISS. Clicking it enables ISS follow.
-- OrbitControls always target Earth, so manual drag-orbit remains Earth-centered.
-- Manual orbit pauses following; after 30 seconds without drag movement, follow resumes.
-- Follow moves the camera around an Earth-centered sphere at the current zoom distance. This preserves zoom and prevents a straight interpolation through the planet.
-- The renderer sizes both its drawing buffer and CSS display size from the canvas host's bounds, keeping the Earth centered after resize.
+## Reusable 3D interactions
 
-### Trajectory appearance
+- `ThreeObjectInteractionService.register(id, object, data)` registers an interactive object with a stable ID and data payload. The service raycasts registered objects and exposes selection and hover streams for scene components to reuse.
+- The ISS model is scaled to `0.2`. Its invisible hit sphere is derived from the imported model's bounding box and attached to the model, so the selectable target follows its actual rendered bounds and scale.
+- A primary pointer gesture selects only if movement stays within the five-pixel click threshold. Pointer movement beyond that threshold remains an orbit gesture rather than a click.
+- Pointerdown is handled in the capture phase. A start on Earth, empty space, or a registered non-ISS object clears ISS selection and retargets the camera to Earth's center before OrbitControls handles the gesture. A start on the ISS hit sphere preserves ISS focus. This makes the first Earth/background drag work without a preliminary click.
+- The canvas cursor is `pointer` over a registered object, `grab` when orbiting is available, and `grabbing` during an orbit drag. The popover header uses its own drag cursor.
 
-- The 95-minute path is sampled at five-minute intervals.
-- The oldest point is red and vertex colors progress through the rainbow to violet at the newest point.
-- A violet connector joins the interpolated ISS model to the most recent trajectory point.
+## ISS information popover
+
+- Clicking the ISS opens a non-modal dialog with the current latitude, longitude, altitude, update time, and trajectory range.
+- The dialog tracks the projected ISS position. Its arrow endpoint uses the current projected bounding-sphere radius plus a six-pixel gap, so the arrow stays outside the model as the camera moves or zooms.
+- Drag the header to reposition the dialog; its controls collapse or expand the details and close the selection. Closing clears selection and returns camera focus to Earth.
+
+## Camera and navigation
+
+- OrbitControls manages the camera orbit. Its target switches to the ISS while ISS focus is active and to Earth's center when ISS focus is cleared.
+- Selecting the ISS enables camera follow. Manual orbit temporarily pauses that follow; it resumes after 30 seconds if ISS focus remains active. A gesture that starts away from the ISS instead retargets Earth before orbiting.
+- The bottom-right navigation provides zoom-in/out buttons, a zoom slider synchronized with wheel and button zoom, and Locate. Locate runs the ISS focus/follow action without opening the details dialog.
+- Camera zoom limits are clamped for the active focus target. The minimum ISS focus distance is calculated from the ISS model bounds with a clearance margin.
+- The renderer sizes its drawing buffer and CSS display size from the canvas host's bounds, keeping Earth centered after resize.
 
 ## Important files
 
@@ -55,9 +62,12 @@ The app is a globe with a tiny ISS model moving around it. Angular runs the page
 | --- | --- |
 | `src/app/core/services/iss-api.service.ts` | Live and historical ISS API requests |
 | `src/app/features/tracker/tracker.facade.ts` | Polling, loading state, and trajectory merging |
-| `src/app/features/tracker/iss-scene/three-scene.service.ts` | Three.js scene, model, path, camera, and cleanup |
-| `src/app/features/tracker/iss-scene/iss-scene.component.ts` | Angular canvas host and Three.js lifecycle |
-| `public/shaders/fragment.glsl` | Earth texture longitude alignment |
+| `src/app/features/tracker/iss-scene/iss-position-interpolator.ts` | Timestamp-based spatial interpolation and resume transition |
+| `src/app/features/tracker/iss-scene/three-object-interaction.service.ts` | Reusable 3D hit-testing, selection, and hover |
+| `src/app/features/tracker/iss-scene/three-scene.service.ts` | Three.js scene, Earth shader, model, path, camera, and cleanup |
+| `src/app/features/tracker/iss-scene/iss-scene.component.ts` | Angular canvas host, selection state, and ISS details |
+| `src/app/shared/object-info-popover/object-info-popover.component.ts` | Reusable draggable and collapsible details popover |
+| `public/shaders/fragment.glsl` | Earth day/night texture blend and longitude alignment |
 
 ## Development
 
@@ -66,6 +76,12 @@ Angular 22 requires Node.js 22.22.3 or later.
 ```bash
 npm install
 npm start
+```
+
+Run the unit tests with:
+
+```bash
+npm test
 ```
 
 Build a production bundle with:

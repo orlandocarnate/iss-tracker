@@ -54,11 +54,25 @@ export class IssApiService {
       throw new Error('Where the ISS At returned invalid ISS coordinates.');
     }
 
+    const solarCoordinates =
+      typeof position.solar_lat === 'number' &&
+      Number.isFinite(position.solar_lat) &&
+      position.solar_lat >= -90 &&
+      position.solar_lat <= 90 &&
+      typeof position.solar_lon === 'number' &&
+      Number.isFinite(position.solar_lon)
+        ? {
+            solarLatitude: position.solar_lat,
+            solarLongitude: position.solar_lon
+          }
+        : {};
+
     return {
       latitude: position.latitude,
       longitude: position.longitude,
       altitudeKm: position.altitude,
-      timestamp: position.timestamp
+      timestamp: position.timestamp,
+      ...solarCoordinates
     };
   }
 
