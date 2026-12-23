@@ -47,6 +47,12 @@ npm install
 npm start
 ```
 
+Run unit tests:
+
+```bash
+npm test
+```
+
 Create a production build:
 
 ```bash

@@ -78,6 +78,12 @@ npm install
 npm start
 ```
 
+Run the unit tests with:
+
+```bash
+npm test
+```
+
 Build a production bundle with:
 
 ```bash

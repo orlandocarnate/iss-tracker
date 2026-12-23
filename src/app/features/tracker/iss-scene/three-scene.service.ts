@@ -7,6 +7,7 @@ import { BehaviorSubject, Observable, Subscription } from 'rxjs';
 import { IssPosition } from '../../../core/models/iss-position.model';
 import { ThreeObjectInteractionService } from './three-object-interaction.service';
 import { IssPositionInterpolator } from './iss-position-interpolator';
+import { toEarthLocalDirection } from './earth-local-direction';
 
 const EARTH_RADIUS_SCENE = 90;
 const EARTH_RADIUS_KM = 6_371;
@@ -378,16 +379,12 @@ export class ThreeSceneService {
       return;
     }
 
-    const latitude = THREE.MathUtils.degToRad(position.solarLatitude);
-    const longitude = THREE.MathUtils.degToRad(
-      ((position.solarLongitude % 360) + 360) % 360
-    );
-    const latitudeScale = Math.cos(latitude);
     this.earthSunDirectionLocal
       .set(
-        -latitudeScale * Math.cos(longitude),
-        Math.sin(latitude),
-        latitudeScale * Math.sin(longitude)
+        ...toEarthLocalDirection(
+          position.solarLatitude,
+          position.solarLongitude
+        )
       )
       .normalize();
     this.hasSolarPositionUniform.value = 1;
